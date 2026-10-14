@@ -1,0 +1,44 @@
+info:
+  app:
+    name: '@info.app.name@'
+    version: '@info.app.version@'
+    grailsVersion: '@info.app.grailsVersion@'
+server:
+  port: ${PORT:8080}
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  compression:
+    enabled: false
+  tomcat:
+    max-connections: 8192
+    accept-count: 1000
+    threads:
+      max: 64
+      min-spare: 16
+spring:
+  threads:
+    virtual:
+      # Java 21 pins a virtual thread inside synchronized. sqlite-jdbc synchronizes on every
+      # call, so virtual threads stall the request pool. Platform threads stay faster here.
+      enabled: false
+  main:
+    banner-mode: "off"
+  jmx:
+    enabled: false
+grails:
+  codegen:
+    defaultPackage: campfire
+  profile: web
+  views:
+    gsp:
+      encoding: UTF-8
+campfire:
+  db: ${CAMPFIRE_DB:data/campfire.sqlite}
+  cache-mb: ${CAMPFIRE_RESPONSE_CACHE_MB:64}
+  read-pool: ${CAMPFIRE_READ_POOL:16}
+  # Passwordless session_token=bench. Off unless the benchmark task turns it on.
+  bench-session: ${CAMPFIRE_BENCH_SESSION:false}
+  filter:
+    enabled: ${CAMPFIRE_FILTER:true}
+logging:
+  level:
+    root: WARN

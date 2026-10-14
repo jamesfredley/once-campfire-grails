@@ -1,0 +1,93 @@
+buildscript {
+    repositories {
+        mavenCentral()
+        maven { url = 'https://repo.grails.org/grails/restricted' }
+    }
+    dependencies {
+        classpath platform("org.apache.grails:grails-bom:$grailsVersion")
+        classpath "org.apache.grails:grails-gradle-plugins"
+    }
+}
+
+plugins {
+    id 'war'
+    id 'idea'
+    id 'eclipse'
+}
+
+apply plugin: 'org.apache.grails.gradle.grails-web'
+apply plugin: 'org.apache.grails.gradle.grails-gsp'
+
+group = 'campfire'
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://repo.grails.org/grails/restricted' }
+}
+
+dependencies {
+    profile 'org.apache.grails.profiles:web'
+    implementation platform("org.apache.grails:grails-bom:$grailsVersion")
+    implementation 'org.apache.grails:grails-core'
+    implementation 'org.apache.grails:grails-databinding'
+    implementation 'org.apache.grails:grails-events'
+    implementation 'org.apache.grails:grails-gsp'
+    implementation 'org.apache.grails:grails-interceptors'
+    implementation 'org.apache.grails:grails-logging'
+    implementation 'org.apache.grails:grails-services'
+    implementation 'org.apache.grails:grails-sitemesh3'
+    implementation 'org.apache.grails:grails-url-mappings'
+    implementation 'org.apache.grails:grails-web-boot'
+    implementation 'org.springframework.boot:spring-boot-autoconfigure'
+    implementation 'org.springframework.boot:spring-boot-starter'
+    implementation 'org.springframework.boot:spring-boot-starter-logging'
+    implementation 'org.springframework.boot:spring-boot-starter-tomcat'
+    implementation 'org.xerial:sqlite-jdbc:3.49.1.0'
+    implementation 'at.favre.lib:bcrypt:0.10.2'
+    testImplementation 'org.springframework:spring-test'
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+compileJava.options.release = 21
+
+grails {
+    // Grails 8 leaves invokedynamic off unless a build opts in.
+    indy = false
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+}
+
+afterEvaluate {
+    tasks.named('bootRun') {
+        jvmArgs '-Xms1g', '-Xmx1g', '-XX:+UseG1GC', '-Dgrails.env=production'
+        // This task is the benchmark. A plain java -jar run does not accept session_token=bench.
+        environment 'CAMPFIRE_BENCH_SESSION', 'true'
+    }
+}
+
+tasks.register('printRuntimeClasspath') {
+    dependsOn tasks.named('classes')
+    doLast {
+        file('build/runtime-cp.txt').text = sourceSets.main.runtimeClasspath.asPath
+    }
+}
+
+tasks.register('bench', JavaExec) {
+    group = 'verification'
+    description = 'Timed HTTP load against a running server. Start bootRun first. -Pargs="base clients warmup measure [path]"'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'campfire.bench.LoadMain'
+    workingDir = projectDir
+    if (project.hasProperty('args')) {
+        args project.property('args').toString().split('\\s+')
+    }
+}

@@ -1,0 +1,10 @@
+.gradle/
+build/
+out/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.idea/
+*.iml
+.DS_Store
