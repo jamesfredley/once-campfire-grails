@@ -113,7 +113,7 @@ public final class CampfireEngine {
             return true;
         }
         if (read && "/assets/campfire.css".equals(path)) {
-            writeRaw(request, response, CSS, null, "text/css;charset=UTF-8", etag(CSS));
+            writeRaw(request, response, CSS, null, "text/css;charset=UTF-8", etag(CSS), "public, max-age=86400");
             return true;
         }
         if (read && "/session/new".equals(path)) {
@@ -209,7 +209,8 @@ public final class CampfireEngine {
         if (user == null) {
             return;
         }
-        String key = key("/rooms/" + roomId, user.id());
+        String before = query(request.getQueryString(), "before");
+        String key = key("/rooms/" + roomId + (before == null || before.isEmpty() ? "" : "?before=" + before), user.id());
         if (serveHit(request, response, key, start)) {
             return;
         }
@@ -222,7 +223,11 @@ public final class CampfireEngine {
                 redirect(response, "/");
                 return;
             }
-            byte[] raw = roomPage(roomId, name, user.name(), database.sidebar(user.id()), database.latest(roomId, 40));
+            List<Database.Msg> rows = latestOrBefore(response, roomId, before);
+            if (rows == null) {
+                return;
+            }
+            byte[] raw = roomPage(roomId, name, user.name(), database.sidebar(user.id()), rows, before != null && !before.isEmpty());
             admit(request, response, key, start, user, roomId, raw, HTML);
         }
     }
@@ -448,6 +453,11 @@ public final class CampfireEngine {
     }
 
     private void writeRaw(HttpServletRequest request, HttpServletResponse response, byte[] raw, byte[] gzip, String contentType, String etag) throws IOException {
+        writeRaw(request, response, raw, gzip, contentType, etag, "private");
+    }
+
+    private void writeRaw(HttpServletRequest request, HttpServletResponse response, byte[] raw, byte[] gzip, String contentType, String etag, String cacheControl) throws IOException {
+        protect(response);
         String inm = etag == null ? null : request.getHeader("If-None-Match");
         if (etag != null && inm != null && (inm.equals(etag) || "*".equals(inm))) {
             response.setStatus(304);
@@ -459,7 +469,7 @@ public final class CampfireEngine {
         byte[] body = useGzip ? gzip : raw;
         response.setStatus(200);
         response.setContentType(contentType);
-        response.setHeader("Cache-Control", "private");
+        response.setHeader("Cache-Control", cacheControl);
         response.setHeader("Vary", "Accept-Encoding");
         if (etag != null) {
             response.setHeader("ETag", etag);
@@ -522,6 +532,9 @@ public final class CampfireEngine {
     static boolean acceptsGzip(String header) {
         if (header == null || header.isEmpty()) {
             return false;
+        }
+        if ("gzip".equalsIgnoreCase(header)) {
+            return true;
         }
         Double gzip = null;
         Double wildcard = null;
@@ -679,13 +692,21 @@ public final class CampfireEngine {
         return preferred != null && !preferred.isEmpty() ? preferred : fallback;
     }
 
+    /** The headers Grails would add in its security filter. Set here so the short-circuit does not drop them. */
+    private static void protect(HttpServletResponse response) {
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        response.setHeader("X-Frame-Options", "SAMEORIGIN");
+    }
+
     private static void redirect(HttpServletResponse response, String location) {
+        protect(response);
         response.setStatus(302);
         response.setHeader("Location", location);
         response.setContentLength(0);
     }
 
     private static void text(HttpServletResponse response, int status, String body) throws IOException {
+        protect(response);
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         response.setStatus(status);
         response.setContentType("text/plain;charset=UTF-8");
@@ -709,20 +730,50 @@ public final class CampfireEngine {
         return "W/\"" + Long.toHexString(crc.getValue()) + "-" + raw.length + "\"";
     }
 
-    private static byte[] roomPage(long roomId, String name, String user, List<Database.RoomName> rooms, List<Database.Msg> messages) {
-        StringBuilder html = new StringBuilder(messages.size() * 180 + 1200);
+    private List<Database.Msg> latestOrBefore(HttpServletResponse response, long roomId, String before) throws IOException {
+        if (before == null || before.isEmpty()) {
+            return database.latest(roomId, 40);
+        }
+        long anchor;
+        try {
+            anchor = Long.parseLong(before);
+        } catch (NumberFormatException e) {
+            text(response, 404, "not found");
+            return null;
+        }
+        List<Database.Msg> rows = database.before(roomId, anchor, 40);
+        if (rows == null) {
+            text(response, 404, "not found");
+            return null;
+        }
+        return rows;
+    }
+
+    private static byte[] roomPage(long roomId, String name, String user, List<Database.RoomName> rooms, List<Database.Msg> messages, boolean older) {
+        StringBuilder html = new StringBuilder(messages.size() * 180 + 1400);
         openShell(html, name + " · Campfire", rooms, roomId, user);
         html.append("<header class=\"top\"><div><p class=\"kicker\">Room</p><h1>");
         escape(html, name);
         html.append("</h1></div><a class=\"search-link\" href=\"/searches\">Search</a></header><main class=\"transcript\" id=\"messages_room_");
         html.append(roomId);
         html.append("\">");
-        messagesHtml(html, messages);
+        if (older) {
+            html.append("<a class=\"older\" href=\"/rooms/").append(roomId).append("\">Latest</a>");
+        }
+        if (messages.size() == 40) {
+            html.append("<a class=\"older\" href=\"/rooms/").append(roomId).append("?before=").append(messages.get(0).id()).append("\">Older</a>");
+        }
+        if (messages.isEmpty()) {
+            html.append("<p class=\"empty\">No older messages.</p>");
+        } else {
+            messagesHtml(html, messages);
+        }
         html.append("</main><form class=\"composer\" method=\"post\" action=\"/rooms/");
         html.append(roomId);
         html.append("/messages\"><textarea name=\"body\" rows=\"2\" required placeholder=\"Message ");
         escape(html, name);
         html.append("\"></textarea><button type=\"submit\">Send</button></form>");
+        html.append("<script>var t=document.querySelector('.transcript');if(t)t.scrollTop=t.scrollHeight</script>");
         closeShell(html);
         return html.toString().getBytes(StandardCharsets.UTF_8);
     }

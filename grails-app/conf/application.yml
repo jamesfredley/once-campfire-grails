@@ -7,10 +7,13 @@ server:
   port: ${PORT:8080}
   address: ${SERVER_ADDRESS:127.0.0.1}
   compression:
+    # The response cache already stores gzip. Tomcat must not compress those bytes again.
     enabled: false
   tomcat:
     max-connections: 8192
     accept-count: 1000
+    # Tomcat closes a keep-alive connection after 100 responses. The load test keeps one connection open.
+    max-keep-alive-requests: -1
     threads:
       max: 64
       min-spare: 16

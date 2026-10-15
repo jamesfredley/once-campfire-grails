@@ -60,6 +60,20 @@ class CampfireEngineTest {
         assertEquals(4000L, ids.get(39));
         assertTrue(html.contains("id=\"presentation_message_m4000\""));
         assertTrue(html.contains("</turbo-frame></div>"));
+        assertTrue(html.contains("Sign out"));
+        assertTrue(html.contains("href=\"/rooms/1?before=3961\""));
+        assertEquals("nosniff", exchange("GET", "/rooms/1", "session_token=bench", null).getHeader("X-Content-Type-Options"));
+    }
+
+    @Test
+    void olderRoomPageStaysInTheShell() throws Exception {
+        String html = gunzip(get("/rooms/1?before=2000", "session_token=bench"));
+        assertTrue(html.contains("id=\"shared_rooms\""));
+        assertTrue(html.contains(">Latest<"));
+        List<Long> ids = messageIds(html);
+        assertEquals(40, ids.size());
+        assertEquals(1960L, ids.get(0));
+        assertEquals(1999L, ids.get(39));
     }
 
     @Test
@@ -469,7 +483,10 @@ class CampfireEngineTest {
         assertEquals(200, css.getStatus());
         String stylesheet = css.getContentAsString();
         assertTrue(stylesheet.contains(".aside-foot"));
+        assertTrue(stylesheet.contains("position: fixed"));
         assertFalse(stylesheet.contains(".aside-foot { display: none"));
+        assertFalse(stylesheet.contains("body.app { height: auto"));
+        assertEquals("public, max-age=86400", css.getHeader("Cache-Control"));
     }
 
     @Test

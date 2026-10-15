@@ -1,6 +1,8 @@
 package campfire
 
 class CampfireController {
+    static allowedMethods = [page: ['GET', 'HEAD', 'POST']]
+
     CampfireEngine campfireEngine
 
     def page() {

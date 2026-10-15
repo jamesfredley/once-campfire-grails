@@ -44,7 +44,7 @@ button.quiet {
 }
 
 .gate {
-    min-height: 100%;
+    min-height: 100vh;
     display: grid;
     place-items: center;
     padding: 32px 16px;
@@ -97,8 +97,14 @@ button.quiet {
 
 .hint { margin: 16px 0 0; color: var(--muted); font-size: 13px; }
 
+body.app {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+}
+
 .app {
-    min-height: 100%;
+    height: 100%;
     display: grid;
     grid-template-columns: 272px minmax(0, 1fr);
 }
@@ -108,13 +114,14 @@ aside {
     border-right: 1px solid var(--line);
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
+    height: 100%;
+    min-height: 0;
     padding: 18px 14px 12px;
 }
 
 .brand { display: block; padding: 4px 10px 14px; font-size: 20px; }
 
-#shared_rooms { display: flex; flex-direction: column; gap: 2px; }
+#shared_rooms { display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0; overflow: auto; }
 
 #shared_rooms a {
     display: block;
@@ -144,7 +151,7 @@ aside {
     font-size: 14px;
 }
 
-.column { display: flex; flex-direction: column; min-height: 100vh; min-width: 0; }
+.column { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; overflow: hidden; }
 
 .top {
     display: flex;
@@ -178,8 +185,18 @@ aside {
 
 .transcript {
     flex: 1;
+    min-height: 0;
     overflow: auto;
     padding: 22px 28px 8px;
+}
+
+.older {
+    display: inline-block;
+    margin: 0 0 18px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 650;
+    text-decoration: none;
 }
 
 .message { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 4px 10px; margin: 0 0 16px; }
@@ -222,7 +239,11 @@ aside {
     box-shadow: var(--shadow);
 }
 
-textarea { resize: vertical; min-height: 52px; border: 0; margin: 0; padding: 8px; }
+textarea { resize: vertical; min-height: 52px; max-height: 160px; border: 0; margin: 0; padding: 8px; }
+
+.composer textarea, .searchbar input { flex: 1 1 auto; width: auto; min-width: 0; }
+
+.composer button, .searchbar button { flex: none; }
 
 .searchbar { margin: 0; box-shadow: none; padding: 0; border: 0; background: transparent; flex: 1; }
 
@@ -231,8 +252,22 @@ textarea { resize: vertical; min-height: 52px; border: 0; margin: 0; padding: 8p
 .empty { color: var(--muted); padding: 12px 0; }
 
 @media (max-width: 800px) {
-    .app { grid-template-columns: 1fr; }
-    aside { min-height: auto; }
-    #shared_rooms { flex-direction: row; overflow: auto; }
+    .app {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr);
+    }
+    aside {
+        height: auto;
+        min-width: 0;
+        padding: 10px 12px 8px;
+        border-right: 0;
+        border-bottom: 1px solid var(--line);
+    }
+    .brand { padding: 2px 8px 8px; }
+    #shared_rooms { flex-direction: row; flex: none; width: 100%; min-width: 0; overflow-x: auto; }
     #shared_rooms a { white-space: nowrap; }
+    .aside-foot { padding: 8px 8px 0; }
+    .top { padding: 12px 14px; flex-wrap: wrap; }
+    .composer { margin: 8px 10px 12px; }
+    .transcript { padding: 16px 14px 8px; }
 }
