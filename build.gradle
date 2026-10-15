@@ -13,6 +13,7 @@ plugins {
     id 'war'
     id 'idea'
     id 'eclipse'
+    id 'jacoco'
 }
 
 apply plugin: 'org.apache.grails.gradle.grails-web'
@@ -47,6 +48,11 @@ dependencies {
     testImplementation 'org.springframework:spring-test'
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // Spock is the Grails test framework. grails-testing-support-web is what ControllerUnitTest uses.
+    testImplementation 'org.spockframework:spock-core'
+    testImplementation 'org.apache.grails:grails-testing-support-web'
+    // ContainerGebSpec, from the Grails Geb guide. The integrationTest source set comes from grails-web.
+    integrationTestImplementation testFixtures('org.apache.grails:grails-geb')
 }
 
 java {
@@ -64,6 +70,63 @@ grails {
 
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
+}
+
+// The browser container reaches the host through host.testcontainers.internal, so the test
+// server cannot stay bound to 127.0.0.1. bootRun is unchanged.
+def gebDatabase = layout.buildDirectory.file('geb-campfire.sqlite').get().asFile
+tasks.named('integrationTest') {
+    systemProperty 'server.address', '0.0.0.0'
+    systemProperty 'campfire.db', gebDatabase.absolutePath
+    systemProperty 'campfire.bench-session', 'true'
+    systemProperty 'grails.geb.atCheckWaiting.enabled', 'true'
+    systemProperty 'grails.geb.timeouts.timeout', '20'
+    doFirst {
+        gebDatabase.delete()
+        new File(gebDatabase.absolutePath + '-wal').delete()
+        new File(gebDatabase.absolutePath + '-shm').delete()
+    }
+}
+
+// The test runtime loads the Java compiler output. compileGroovy also emits those classes,
+// and JaCoCo rejects the pair. Groovy-only types are added on their own.
+def applicationClasses = files(
+        fileTree(dir: layout.buildDirectory.dir('classes/java/main'), exclude: ['**/campfire/bench/**']),
+        fileTree(dir: layout.buildDirectory.dir('classes/groovy/main'), include: [
+                '**/campfire/Application*',
+                '**/campfire/ApplicationLoader*',
+                '**/campfire/UrlMappings*',
+                '**/campfire/CampfireController*'
+        ])
+)
+
+jacocoTestReport {
+    dependsOn tasks.named('test'), tasks.named('integrationTest')
+    executionData.from(fileTree(layout.buildDirectory.dir('jacoco')).include('**/*.exec'))
+    classDirectories.setFrom(applicationClasses)
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+jacocoTestCoverageVerification {
+    dependsOn tasks.named('jacocoTestReport')
+    executionData.setFrom(jacocoTestReport.executionData)
+    classDirectories.setFrom(applicationClasses)
+    violationRules {
+        rule {
+            limit {
+                counter = 'LINE'
+                value = 'COVEREDRATIO'
+                minimum = 0.95
+            }
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('jacocoTestCoverageVerification')
 }
 
 afterEvaluate {
