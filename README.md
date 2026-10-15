@@ -1,5 +1,7 @@
 # Campfire on Grails 8
 
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+
 A Grails 8.0.0 group chat shaped like [Basecamp Campfire](https://github.com/basecamp/once-campfire). The other language ports are cloned in the parent directory for reference. They are not a different web framework. They are the same product, and the fast ones all do the same thing on a read:
 
 1. Read the SQLite epoch. `PRAGMA data_version` comes from one observer connection, because that counter is per connection. This process also counts its own commits, which do not move `data_version` on the connection that wrote them.
@@ -40,9 +42,13 @@ The seeded people use the password `password`. That is the local demo account, t
 
 ```
 gradlew.bat test
+gradlew.bat integrationTest
+gradlew.bat jacocoTestCoverageVerification
 gradlew.bat bootRun
 gradlew.bat bench
 ```
+
+`test` runs the JUnit engine specs and the Spock specs for the Grails controller, filter, URL mappings, and the branches those engine tests do not hit. `integrationTest` is the Geb suite. It extends `ContainerGebSpec`, so the browser runs in a Testcontainers container and needs a container runtime. The coverage check keeps the application line ratio from dropping below 95 percent. The load generator in `campfire.bench` is outside the gate. A few defensive branches stay uncovered: a SQLException or IOException that the driver does not raise in this suite, the double-checked cache lock, and a null guard in the HTML escaper that no caller reaches.
 
 `bench` expects `http://127.0.0.1:8080`. It uses 16 keep-alive clients, 2 seconds of warmup and 8 seconds of measurement, with gzip. `-Pargs` replaces that: base URL, clients, warmup seconds, measure seconds, and an optional single path.
 
