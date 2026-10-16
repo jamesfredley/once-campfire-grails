@@ -30,8 +30,13 @@ class Application extends GrailsAutoConfiguration {
     }
 
     @Bean
-    CampfireEngine campfireEngine(Database database, ResponseCache cache) {
-        new CampfireEngine(database, cache)
+    RoomEvents roomEvents() {
+        new RoomEvents()
+    }
+
+    @Bean
+    CampfireEngine campfireEngine(Database database, ResponseCache cache, RoomEvents events) {
+        new CampfireEngine(database, cache, events)
     }
 
     @Bean
@@ -40,6 +45,7 @@ class Application extends GrailsAutoConfiguration {
         FilterRegistrationBean registration = new FilterRegistrationBean()
         registration.filter = new CampfireFilter(engine)
         registration.order = Integer.MIN_VALUE
+        registration.asyncSupported = true
         registration.addUrlPatterns('/*')
         registration.name = 'campfireFilter'
         registration

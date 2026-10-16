@@ -27,6 +27,11 @@ spring:
     banner-mode: "off"
   jmx:
     enabled: false
+  servlet:
+    multipart:
+      # The engine accepts a 2 MB file plus the text fields. A lower container limit turns that upload into a 500.
+      max-file-size: 3MB
+      max-request-size: 3MB
 grails:
   codegen:
     defaultPackage: campfire

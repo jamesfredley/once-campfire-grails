@@ -34,7 +34,13 @@ public final class Database implements AutoCloseable {
     /** One round trip: the session's user, and whether that user is in the room. */
     public record Access(Person person, boolean member) {}
 
-    public record Msg(long id, String clientId, String author, String body) {}
+    public record Msg(long id, String clientId, String author, String body, Long fileId, String fileName, String fileType) {
+        public Msg(long id, String clientId, String author, String body) {
+            this(id, clientId, author, body, null, null, null);
+        }
+    }
+
+    public record FileBlob(String name, String contentType, byte[] bytes) {}
 
     public record PostResult(Msg message, int status) {}
 
@@ -67,6 +73,7 @@ public final class Database implements AutoCloseable {
     private final PreparedStatement touchRoom;
     private final PreparedStatement insertSession;
     private final PreparedStatement deleteSession;
+    private final PreparedStatement insertAttachment;
     private final Thread checkpointer;
     private final boolean benchSession;
     private volatile boolean closed;
@@ -107,6 +114,8 @@ public final class Database implements AutoCloseable {
         insertSession = writer.prepareStatement(
                 "INSERT INTO sessions(user_id, token, user_agent, ip_address, last_active_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?)");
         deleteSession = writer.prepareStatement("DELETE FROM sessions WHERE token=?");
+        insertAttachment = writer.prepareStatement(
+                "INSERT INTO attachments(message_id, name, content_type, bytes) VALUES (?,?,?,?)");
         observer = open(path, true);
         observerVersion = observer.prepareStatement("PRAGMA data_version");
         checkpoint = open(path, false);
@@ -273,6 +282,24 @@ public final class Database implements AutoCloseable {
         }
     }
 
+    /**
+     * The oldest messages newer than {@code afterId} in this room, at most {@code limit}, in ascending id order.
+     * The caller repeats with the last returned id until the page is short, so a long gap is not dropped.
+     */
+    public List<Msg> after(long roomId, long afterId, int limit) {
+        Reader reader = checkout();
+        try {
+            reader.after.setLong(1, roomId);
+            reader.after.setLong(2, afterId);
+            reader.after.setInt(3, limit);
+            return readMessages(reader.after, true);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            readers.offer(reader);
+        }
+    }
+
     public List<Msg> search(long userId, String match, int limit) {
         Reader reader = checkout();
         try {
@@ -419,6 +446,10 @@ public final class Database implements AutoCloseable {
      * Authorization and the author name are read inside the write transaction.
      */
     public PostResult post(String token, long roomId, String clientId, String body) {
+        return post(token, roomId, clientId, body, null, null, null);
+    }
+
+    public PostResult post(String token, long roomId, String clientId, String body, String fileName, String fileType, byte[] fileBytes) {
         if (writerBroken) {
             throw new IllegalStateException("SQLite writer is unusable");
         }
@@ -443,6 +474,21 @@ public final class Database implements AutoCloseable {
                         if (rs.next()) {
                             user = new Person(rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4));
                             status = rs.getInt(5) == 1 ? 200 : 404;
+                        }
+                    }
+                    if (user == null) {
+                        try (PreparedStatement botPost = writer.prepareStatement(
+                                "SELECT u.id, u.name, u.role, u.status, " +
+                                "EXISTS(SELECT 1 FROM memberships m WHERE m.user_id=u.id AND m.room_id=?) " +
+                                "FROM users u WHERE u.bot_token=? AND u.role=2 AND u.status=0")) {
+                            botPost.setLong(1, roomId);
+                            botPost.setString(2, token);
+                            try (ResultSet rs = botPost.executeQuery()) {
+                                if (rs.next()) {
+                                    user = new Person(rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4));
+                                    status = rs.getInt(5) == 1 ? 200 : 404;
+                                }
+                            }
                         }
                     }
                 }
@@ -476,6 +522,13 @@ public final class Database implements AutoCloseable {
                 insertSearch.setLong(1, id);
                 insertSearch.setString(2, body);
                 insertSearch.executeUpdate();
+                if (fileBytes != null) {
+                    insertAttachment.setLong(1, id);
+                    insertAttachment.setString(2, fileName == null ? "file" : fileName);
+                    insertAttachment.setString(3, fileType == null ? "application/octet-stream" : fileType);
+                    insertAttachment.setBytes(4, fileBytes);
+                    insertAttachment.executeUpdate();
+                }
                 markUnread.setString(1, now);
                 markUnread.setString(2, now);
                 markUnread.setLong(3, roomId);
@@ -486,7 +539,16 @@ public final class Database implements AutoCloseable {
                 touchRoom.executeUpdate();
                 writer.commit();
                 writes.incrementAndGet();
-                return new PostResult(new Msg(id, clientId, user.name(), body), 200);
+                Long fileId = null;
+                if (fileBytes != null) {
+                    try (Statement st = writer.createStatement();
+                         ResultSet ids = st.executeQuery("SELECT id FROM attachments WHERE message_id=" + id)) {
+                        if (ids.next()) {
+                            fileId = ids.getLong(1);
+                        }
+                    }
+                }
+                return new PostResult(new Msg(id, clientId, user.name(), body, fileId, fileName, fileType), 200);
             } catch (Exception e) {
                 failure = e;
                 rollbackOrQuarantine(e);
@@ -525,7 +587,7 @@ public final class Database implements AutoCloseable {
         for (Reader reader : readers) {
             reader.close();
         }
-        closeQuietly(postAccess, insertMessage, insertRichText, insertSearch, markUnread, touchRoom, insertSession, deleteSession);
+        closeQuietly(postAccess, insertMessage, insertRichText, insertSearch, markUnread, touchRoom, insertSession, deleteSession, insertAttachment);
         closeQuietly(observerVersion);
         closeQuietly(writer, observer, checkpoint);
     }
@@ -540,12 +602,20 @@ public final class Database implements AutoCloseable {
     }
 
     private List<Msg> readMessages(PreparedStatement statement) throws SQLException {
+        return readMessages(statement, false);
+    }
+
+    private List<Msg> readMessages(PreparedStatement statement, boolean oldestFirst) throws SQLException {
         try (ResultSet rs = statement.executeQuery()) {
             List<Msg> rows = new ArrayList<>();
             while (rs.next()) {
-                rows.add(new Msg(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4) == null ? "" : rs.getString(4)));
+                Long fileId = rs.getObject(5) == null ? null : rs.getLong(5);
+                rows.add(new Msg(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4) == null ? "" : rs.getString(4),
+                        fileId, rs.getString(6), rs.getString(7)));
             }
-            Collections.reverse(rows);
+            if (!oldestFirst) {
+                Collections.reverse(rows);
+            }
             return rows;
         }
     }
@@ -563,16 +633,95 @@ public final class Database implements AutoCloseable {
                 }
             }
         }
-        boolean hasUsers;
+        boolean seeded;
         try (Statement st = writer.createStatement();
              ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM users")) {
             rs.next();
-            hasUsers = rs.getInt(1) > 0;
+            seeded = rs.getInt(1) == 0;
         }
-        if (!hasUsers) {
+        if (seeded) {
             seed();
         }
         reconcileBenchSession();
+        ensureSchema();
+        if (seeded) {
+            seedCampbot();
+        }
+    }
+
+    /** Tables and columns an older file does not have. This does not grant access. */
+    private void ensureSchema() throws SQLException {
+        try (Statement st = writer.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS attachments (id integer PRIMARY KEY AUTOINCREMENT NOT NULL, message_id integer NOT NULL UNIQUE, name varchar NOT NULL, content_type varchar NOT NULL, bytes blob NOT NULL)");
+            try {
+                st.execute("ALTER TABLE users ADD COLUMN bot_token varchar");
+            } catch (SQLException ignored) {
+                // The column is already there on a database this process created earlier.
+            }
+        }
+    }
+
+    /** Campbot belongs to a newly seeded demo. A later restart does not put that grant back. */
+    private void seedCampbot() throws SQLException {
+        String now = now();
+        try (PreparedStatement botUser = writer.prepareStatement(
+                "INSERT INTO users(name, email_address, password_digest, role, status, avatar_token, bot_token, created_at, updated_at) " +
+                "SELECT 'Campbot','campbot@example.com','x',2,0,'campbot','camp-bot-token',?,? " +
+                "WHERE NOT EXISTS (SELECT 1 FROM users WHERE email_address='campbot@example.com')")) {
+            botUser.setString(1, now);
+            botUser.setString(2, now);
+            botUser.executeUpdate();
+        }
+        try (PreparedStatement member = writer.prepareStatement(
+                "INSERT INTO memberships(room_id, user_id, involvement, connections, created_at, updated_at) " +
+                "SELECT r.id, u.id, 'mentions', 0, ?, ? FROM rooms r, users u " +
+                "WHERE u.email_address='campbot@example.com' AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.room_id=r.id AND m.user_id=u.id)")) {
+            member.setString(1, now);
+            member.setString(2, now);
+            member.executeUpdate();
+        }
+    }
+
+    public Access bot(String token, long roomId) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        Reader reader = checkout();
+        try {
+            reader.bot.setLong(1, roomId);
+            reader.bot.setString(2, token);
+            try (ResultSet rs = reader.bot.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                return new Access(new Person(rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4)), rs.getInt(5) == 1);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            readers.offer(reader);
+        }
+    }
+
+    public FileBlob attachment(String token, long id) {
+        if (token == null || token.isEmpty() || ("bench".equals(token) && !benchSession)) {
+            return null;
+        }
+        Reader reader = checkout();
+        try {
+            reader.file.setString(1, token);
+            reader.file.setLong(2, id);
+            try (ResultSet rs = reader.file.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                return new FileBlob(rs.getString(1), rs.getString(2), rs.getBytes(3));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            readers.offer(reader);
+        }
     }
 
     private void reconcileBenchSession() throws SQLException {
@@ -798,12 +947,15 @@ public final class Database implements AutoCloseable {
         final PreparedStatement roomName;
         final PreparedStatement latest;
         final PreparedStatement before;
+        final PreparedStatement after;
         final PreparedStatement anchor;
         final PreparedStatement search;
         final PreparedStatement sidebar;
         final PreparedStatement firstRoom;
         final PreparedStatement avatar;
         final PreparedStatement login;
+        final PreparedStatement bot;
+        final PreparedStatement file;
 
         Reader(Connection connection) throws SQLException {
             this.connection = connection;
@@ -818,19 +970,38 @@ public final class Database implements AutoCloseable {
                     "SELECT 1 FROM memberships WHERE user_id=? AND room_id=? LIMIT 1");
             roomName = connection.prepareStatement("SELECT name FROM rooms WHERE id=?");
             String messageSql =
-                    "SELECT m.id, m.client_message_id, u.name, rt.body FROM messages m " +
+                    "SELECT m.id, m.client_message_id, u.name, rt.body, a.id, a.name, a.content_type FROM messages m " +
                     "JOIN users u ON u.id=m.creator_id " +
-                    "LEFT JOIN action_text_rich_texts rt ON rt.record_type='Message' AND rt.record_id=m.id AND rt.name='body' ";
+                    "LEFT JOIN action_text_rich_texts rt ON rt.record_type='Message' AND rt.record_id=m.id AND rt.name='body' " +
+                    "LEFT JOIN attachments a ON a.message_id=m.id ";
             latest = connection.prepareStatement(messageSql + "WHERE m.room_id=? ORDER BY m.created_at DESC, m.id DESC LIMIT ?");
             before = connection.prepareStatement(messageSql +
                     "WHERE m.room_id=? AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) ORDER BY m.created_at DESC, m.id DESC LIMIT ?");
+            after = connection.prepareStatement(
+                    "SELECT m.id, m.client_message_id, u.name, rt.body, a.id, a.name, a.content_type FROM (" +
+                    "SELECT id FROM messages WHERE room_id=? AND id>? ORDER BY id ASC LIMIT ?) picked " +
+                    "JOIN messages m ON m.id=picked.id JOIN users u ON u.id=m.creator_id " +
+                    "LEFT JOIN action_text_rich_texts rt ON rt.record_type='Message' AND rt.record_id=m.id AND rt.name='body' " +
+                    "LEFT JOIN attachments a ON a.message_id=m.id ORDER BY m.id ASC");
             anchor = connection.prepareStatement("SELECT created_at FROM messages WHERE id=? AND room_id=?");
             search = connection.prepareStatement(
-                    "SELECT m.id, m.client_message_id, u.name, idx.body FROM message_search_index idx " +
+                    "SELECT m.id, m.client_message_id, u.name, idx.body, a.id, a.name, a.content_type FROM message_search_index idx " +
                     "JOIN messages m ON m.id=idx.rowid " +
                     "JOIN memberships mm ON mm.room_id=m.room_id AND mm.user_id=? " +
                     "JOIN users u ON u.id=m.creator_id " +
+                    "LEFT JOIN attachments a ON a.message_id=m.id " +
                     "WHERE idx.body MATCH ? ORDER BY m.id DESC LIMIT ?");
+            bot = connection.prepareStatement(
+                    "SELECT u.id, u.name, u.role, u.status, " +
+                    "EXISTS(SELECT 1 FROM memberships m WHERE m.user_id=u.id AND m.room_id=?) " +
+                    "FROM users u WHERE u.bot_token=? AND u.role=2 AND u.status=0");
+            file = connection.prepareStatement(
+                    "SELECT a.name, a.content_type, a.bytes FROM attachments a " +
+                    "JOIN messages m ON m.id=a.message_id " +
+                    "JOIN sessions s ON s.token=? " +
+                    "JOIN users u ON u.id=s.user_id AND u.status=0 " +
+                    "JOIN memberships mm ON mm.room_id=m.room_id AND mm.user_id=u.id " +
+                    "WHERE a.id=?");
             sidebar = connection.prepareStatement(
                     "SELECT r.id, r.name FROM rooms r JOIN memberships m ON m.room_id=r.id " +
                     "WHERE m.user_id=? AND r.type='Rooms::Open' AND IFNULL(m.involvement,'')<>'invisible' ORDER BY r.name COLLATE NOCASE");
@@ -844,7 +1015,7 @@ public final class Database implements AutoCloseable {
 
         @Override
         public void close() {
-            closeQuietly(auth, access, person, member, roomName, latest, before, anchor, search, sidebar, firstRoom, avatar, login, connection);
+            closeQuietly(auth, access, person, member, roomName, latest, before, after, anchor, search, bot, file, sidebar, firstRoom, avatar, login, connection);
         }
     }
 

@@ -227,6 +227,10 @@ aside {
 
 .message p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+.preview { display: block; max-width: min(420px, 100%); margin-top: 8px; border-radius: 12px; }
+
+input.file { width: auto; max-width: 160px; }
+
 .composer, .searchbar {
     display: flex;
     gap: 10px;

@@ -20,6 +20,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -417,12 +418,19 @@ class CampfireEngineTest {
     @Test
     void reopeningWithoutBenchSessionRevokesTheBenchmarkToken() throws Exception {
         Path file = Files.createTempDirectory("campfire-bench-disable").resolve("campfire.sqlite");
+        long fileId;
+        byte[] secret = {9, 8, 7};
         try (Database enabled = Database.open(file, 1, true)) {
             assertNotNull(enabled.authenticate("bench"));
+            Database.PostResult posted = enabled.post("bench", 1, "private-" + System.nanoTime(), "secret-file",
+                    "secret.bin", "application/octet-stream", secret);
+            assertEquals(200, posted.status());
+            fileId = posted.message().fileId();
         }
         try (Database disabled = Database.open(file, 1, false)) {
             assertNull(disabled.authenticate("bench"));
             assertNull(disabled.access("bench", 1));
+            assertNull(disabled.attachment("bench", fileId));
             try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + file);
                  Statement statement = connection.createStatement();
                  var rows = statement.executeQuery("SELECT COUNT(*) FROM sessions WHERE token='bench'")) {
@@ -432,9 +440,25 @@ class CampfireEngineTest {
             disabled.createSession(1, "bench");
             assertNull(disabled.authenticate("bench"));
             assertNull(disabled.access("bench", 1));
+            assertNull(disabled.attachment("bench", fileId));
+            CampfireEngine disabledEngine = new CampfireEngine(disabled, new ResponseCache(4), new RoomEvents());
+            MockHttpServletRequest denied = new MockHttpServletRequest("GET", "/attachments/" + fileId);
+            denied.addHeader("Cookie", "session_token=bench");
+            denied.addHeader("Host", "localhost");
+            MockHttpServletResponse deniedResponse = new MockHttpServletResponse();
+            disabledEngine.handle(denied, deniedResponse);
+            assertEquals(404, deniedResponse.getStatus());
             disabled.createSession(1, "ordinary-session");
             assertNotNull(disabled.authenticate("ordinary-session"));
             assertTrue(disabled.access("ordinary-session", 1).member());
+            assertArrayEquals(secret, disabled.attachment("ordinary-session", fileId).bytes());
+            MockHttpServletRequest allowed = new MockHttpServletRequest("GET", "/attachments/" + fileId);
+            allowed.addHeader("Cookie", "session_token=ordinary-session");
+            allowed.addHeader("Host", "localhost");
+            MockHttpServletResponse allowedResponse = new MockHttpServletResponse();
+            disabledEngine.handle(allowed, allowedResponse);
+            assertEquals(200, allowedResponse.getStatus());
+            assertArrayEquals(secret, allowedResponse.getContentAsByteArray());
         }
     }
 

@@ -195,7 +195,14 @@ class CampfireCoverageSpec extends Specification {
         disabled.stats().contains('misses=1')
         cache.get('missing', epoch) == null
         cache.get('room', epoch) != null
-        cache.stats().contains('entries=')
+        cache.get('x' * 9000, epoch) == null
+        cache.get('huge', epoch) == null
+        def stats = cache.stats()
+        def held = (stats =~ /bytes=(\d+)/)[0][1] as int
+        def limit = (stats =~ /budget=(\d+)/)[0][1] as int
+        held > 0
+        held <= limit
+        stats.contains('entries=')
     }
 
     void 'a room whose name was cleared sends the member home'() {
@@ -270,7 +277,7 @@ class CampfireCoverageSpec extends Specification {
         def closed = Database.open(Files.createTempDirectory('campfire-closed').resolve('campfire.sqlite'), 2, true)
         closed.close()
         def failures = 0
-        [
+        def calls = [
                 { closed.epoch() },
                 { closed.authenticate('bench') },
                 { closed.person(1) },
@@ -286,8 +293,12 @@ class CampfireCoverageSpec extends Specification {
                 { closed.login('david@example.com', 'password') },
                 { closed.createSession(1, 'again') },
                 { closed.deleteSession('bench') },
-                { closed.post('bench', 1, 'closed', 'no') }
-        ].each {
+                { closed.post('bench', 1, 'closed', 'no') },
+                { closed.bot('camp-bot-token', 1) },
+                { closed.attachment('bench', 1) },
+                { closed.after(1, 1, 1) }
+        ]
+        calls.each {
             try {
                 it()
             } catch (IllegalStateException ignored) {
@@ -296,7 +307,7 @@ class CampfireCoverageSpec extends Specification {
         }
 
         then:
-        failures > 0
+        failures == calls.size()
     }
 
     void 'the application wires the database, cache, engine, and filter'() {
@@ -307,7 +318,7 @@ class CampfireCoverageSpec extends Specification {
         when:
         def wired = application.campfireDatabase(file.toString(), 2, true)
         def cache = application.responseCache(1)
-        def campfire = application.campfireEngine(wired, cache)
+        def campfire = application.campfireEngine(wired, cache, application.roomEvents())
         def registration = application.campfireFilter(campfire)
 
         then:
@@ -319,6 +330,94 @@ class CampfireCoverageSpec extends Specification {
 
         cleanup:
         wired?.close()
+    }
+
+    void 'a reopened database keeps Campbot and a full event queue drops the oldest item'() {
+        given:
+        def path = Files.createTempDirectory('campfire-reopen').resolve('campfire.sqlite')
+        def first = Database.open(path, 2, false)
+        first.close()
+        def second = Database.open(path, 2, false)
+        def events = new RoomEvents()
+        events.publish(1, 'nobody home')
+        def dropped = events.subscribe(4)
+        def rooms = RoomEvents.getDeclaredField('rooms')
+        rooms.accessible = true
+        rooms.get(events).remove(4L)
+        events.unsubscribe(dropped)
+        def queue = events.subscribe(3)
+        33.times { events.publish(3, "m$it") }
+
+        expect:
+        second.bot('camp-bot-token', 1)?.member()
+        second.bot(null, 1) == null
+        second.attachment(null, 1) == null
+        queue.poll(1, java.util.concurrent.TimeUnit.SECONDS) == RoomEvents.RESYNC
+
+        cleanup:
+        second?.close()
+    }
+
+    void 'a restarted database does not restore a revoked bot'() {
+        given:
+        def path = Files.createTempDirectory('campfire-revoke').resolve('campfire.sqlite')
+        def first = Database.open(path, 2, false)
+        def jdbc = java.sql.DriverManager.getConnection('jdbc:sqlite:' + path)
+        jdbc.createStatement().executeUpdate("DELETE FROM memberships WHERE user_id=(SELECT id FROM users WHERE email_address='campbot@example.com')")
+        jdbc.createStatement().executeUpdate("UPDATE users SET bot_token='rotated' WHERE email_address='campbot@example.com'")
+        jdbc.close()
+        first.close()
+
+        when:
+        def second = Database.open(path, 2, false)
+        def rotated = second.bot('rotated', 1)
+
+        then:
+        second.bot('camp-bot-token', 1) == null
+        rotated != null
+        !rotated.member()
+
+        cleanup:
+        second?.close()
+    }
+
+    void 'an exhausted event budget asks the caller to retry'() {
+        given:
+        def field = CampfireEngine.getDeclaredField('streams')
+        field.accessible = true
+        def permits = field.get(engine) as java.util.concurrent.Semaphore
+        permits.drainPermits()
+        def http = request('GET', '/rooms/1/events', 'session_token=bench')
+        http.asyncSupported = true
+
+        when:
+        def response = new MockHttpServletResponse()
+        engine.handle(http, response)
+
+        then:
+        response.status == 503
+
+        when:
+        permits.release(1)
+        def recovered = new MockHttpServletResponse()
+        def retry = request('GET', '/rooms/1/events', 'session_token=bench')
+        retry.asyncSupported = true
+        engine.handle(retry, recovered)
+        def opened = false
+        for (int i = 0; i < 40 && !opened; i++) {
+            opened = recovered.contentType?.startsWith('text/event-stream')
+            if (!opened) {
+                Thread.sleep(25)
+            }
+        }
+
+        then:
+        opened
+        !recovered.contentAsString.contains('location.reload')
+
+        cleanup:
+        Thread.allStackTraces.keySet().findAll { it.name == 'campfire-events' }*.interrupt()
+        permits.release(32)
     }
 
     private MockHttpServletResponse exchange(String method, String path, String cookie, String body = 'hello', boolean turbo = true) {

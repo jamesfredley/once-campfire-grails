@@ -22,8 +22,16 @@ import campfire.pages.RoomPage
 import campfire.pages.SearchPage
 import campfire.pages.SignInPage
 
+import java.net.URI
+import java.net.URLEncoder
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+
 import grails.plugin.geb.ContainerGebSpec
 import grails.testing.mixin.integration.Integration
+
+import org.springframework.beans.factory.annotation.Autowired
 
 /**
  * Browser coverage for the same chat a person can sign in to.
@@ -31,6 +39,9 @@ import grails.testing.mixin.integration.Integration
  */
 @Integration
 class CampfireFunctionalSpec extends ContainerGebSpec {
+
+    @Autowired
+    CampfireEngine campfireEngine
 
     void 'home sends a visitor to the sign-in card'() {
         when:
@@ -96,5 +107,39 @@ class CampfireFunctionalSpec extends ContainerGebSpec {
 
         then:
         at SignInPage
+    }
+
+    void 'a rejected live stream reconnects without reloading the room'() {
+        given:
+        def note = "reconnect ${System.nanoTime()}"
+        def client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()
+        campfireEngine.failNextLive()
+
+        when:
+        to SignInPage
+        email.value('david@example.com')
+        passwordField.value('password')
+        submit.click()
+
+        then:
+        at RoomPage
+
+        when:
+        js.exec('window.stay = 1')
+        def cookie = driver.manage().getCookieNamed('session_token').value
+        def room = (driver.currentUrl =~ /\/rooms\/(\d+)/)[0][1]
+        def root = "http://127.0.0.1:${serverPort}"
+        client.send(HttpRequest.newBuilder(URI.create(root + "/rooms/${room}/messages"))
+                .header('Cookie', "session_token=${cookie}")
+                .header('Content-Type', 'application/x-www-form-urlencoded')
+                .POST(HttpRequest.BodyPublishers.ofString('body=' + URLEncoder.encode(note, 'UTF-8')))
+                .build(), HttpResponse.BodyHandlers.discarding())
+
+        then:
+        waitFor(12) { transcript.text().contains(note) }
+        js.exec('return window.stay') == 1
+
+        cleanup:
+        campfireEngine?.clearLiveFailures()
     }
 }

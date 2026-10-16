@@ -30,7 +30,9 @@ Sign in, rooms, a transcript of the latest 40 messages, older pages, FTS5 search
 
 Message markup follows the Campfire verifier: `data-message-id`, a `presentation_message_*` div, a closing `</turbo-frame></div>`, and `messages_room_{id}` as the stream target. Browser writes accept `Sec-Fetch-Site: same-origin` or `same-site`. There is no CSRF token in the form.
 
-This is not a full Campfire. There is no web push, file preview, link unfurling, bots, or websocket fanout.
+A room stays open on `/rooms/{id}/events`. A post is pushed to the other open rooms in this process, and the page appends it. If that stream falls behind or the browser drops it, the browser reconnects and reads what it missed. It does not reload the page. Alerts asks the browser for notification permission and fires while that tab is in the background. That is not Web Push: a closed tab is not woken up. A message can carry one file, and an image is shown in the transcript. `Authorization: Bearer camp-bot-token` posts as Campbot. Campbot is created with a new database and is a member of the seeded rooms. Removing that membership, or changing the token, stays in place the next time the file is opened.
+
+This is not a full Campfire. There is no Web Push to a closed browser, and no link unfurling.
 
 ## Run
 

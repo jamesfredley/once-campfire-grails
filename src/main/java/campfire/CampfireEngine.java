@@ -4,9 +4,16 @@ import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import jakarta.servlet.AsyncContext;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URLEncoder;
+import java.util.Arrays;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Base64;
@@ -49,17 +56,53 @@ public final class CampfireEngine {
     /** Test seam. Runs once inside {@code admit}, after the page is built and before it is sent. */
     static volatile Runnable beforeAdmitForTest;
 
+    /** Test seam. Runs once after a post commits and before that post is published, while later posts wait. */
+    static volatile Runnable beforePublishForTest;
+
+    /** Test seam. The next N live subscriptions are rejected so a browser can prove it reconnects. */
+    static final AtomicInteger failLiveForTest = new AtomicInteger();
+
+    /** Test seam. Runs once on the live thread after the gap is read and before the queue is polled. */
+    static volatile Runnable beforeLivePollForTest;
+
+    /** Test seam. Runs on the live thread before each replay page. The test clears it. */
+    static volatile Runnable beforeReplayBatchForTest;
+
+    /** Rejects the next live subscription. Called on the running engine so the test and the server agree. */
+    public void failNextLive() {
+        failLiveForTest.set(1);
+    }
+
+    public void clearLiveFailures() {
+        failLiveForTest.set(0);
+    }
+
+    private final Object publishOrder = new Object();
+
+    private static final int MAX_FILE = 2_000_000;
+
     private final Database database;
     private final ResponseCache cache;
+    private final RoomEvents events;
+    private final Semaphore streams = new Semaphore(32);
     private final Object[] stripes = new Object[16];
     private final SecureRandom random = new SecureRandom();
 
     public CampfireEngine(Database database, ResponseCache cache) {
+        this(database, cache, new RoomEvents());
+    }
+
+    public CampfireEngine(Database database, ResponseCache cache, RoomEvents events) {
         this.database = database;
         this.cache = cache;
+        this.events = events;
         for (int i = 0; i < stripes.length; i++) {
             stripes[i] = new Object();
         }
+    }
+
+    public RoomEvents events() {
+        return events;
     }
 
     public String stats() {
@@ -101,7 +144,7 @@ public final class CampfireEngine {
     }
 
     private boolean route(HttpServletRequest request, HttpServletResponse response) throws IOException {
-        if (!originAllowed(request)) {
+        if (bearerToken(request) == null && !originAllowed(request)) {
             text(response, 403, "forbidden");
             return true;
         }
@@ -162,6 +205,7 @@ public final class CampfireEngine {
                 text(response, 404, "not found");
                 return true;
             }
+            protect(response);
             response.setStatus(200);
             response.setContentType("image/png");
             response.setContentLength(PNG.length);
@@ -189,6 +233,14 @@ public final class CampfireEngine {
                 post(request, response, roomId);
                 return true;
             }
+            if ("/events".equals(rest) && read) {
+                live(request, response, roomId);
+                return true;
+            }
+        }
+        if (read && path.startsWith("/attachments/")) {
+            attachment(request, response, path);
+            return true;
         }
         if (read && "/".equals(path)) {
             Database.Person user = database.authenticate(cookie(request, "session_token"));
@@ -265,6 +317,7 @@ public final class CampfireEngine {
                 }
             }
             if (rows.isEmpty()) {
+                protect(response);
                 response.setStatus(204);
                 response.setContentLength(0);
                 return;
@@ -326,8 +379,9 @@ public final class CampfireEngine {
     }
 
     private void post(HttpServletRequest request, HttpServletResponse response, long roomId) throws IOException {
-        String token = cookie(request, "session_token");
-        Database.Access access = database.access(token, roomId);
+        String bearer = bearerToken(request);
+        String token = bearer == null ? cookie(request, "session_token") : bearer;
+        Database.Access access = bearer == null ? database.access(token, roomId) : database.bot(token, roomId);
         if (access == null) {
             redirect(response, "/session/new");
             return;
@@ -339,22 +393,62 @@ public final class CampfireEngine {
         if (request.getCharacterEncoding() == null) {
             request.setCharacterEncoding(StandardCharsets.UTF_8.name());
         }
-        String body = first(request.getParameter("message[body]"), request.getParameter("body"));
-        if (body == null || body.isBlank()) {
+        String fileName = null;
+        String fileType = null;
+        byte[] fileBytes = null;
+        String body;
+        if (request.getContentType() != null && request.getContentType().toLowerCase().startsWith("multipart/")) {
+            Upload upload = upload(request);
+            if (upload == null) {
+                text(response, 400, "bad request");
+                return;
+            }
+            if (upload.tooBig) {
+                text(response, 413, "file too large");
+                return;
+            }
+            if (upload.fileBytes != null && upload.fileBytes.length > MAX_FILE) {
+                text(response, 413, "file too large");
+                return;
+            }
+            body = upload.body;
+            fileName = upload.fileName;
+            fileType = upload.fileType;
+            fileBytes = upload.fileBytes;
+        } else {
+            body = first(request.getParameter("message[body]"), request.getParameter("body"));
+        }
+        if ((body == null || body.isBlank()) && fileBytes == null) {
             text(response, 422, "empty message");
             return;
+        }
+        if (body == null || body.isBlank()) {
+            body = fileName;
         }
         if (body.length() > 20_000) {
             text(response, 413, "message too long");
             return;
         }
-        String clientId = first(request.getParameter("message[client_message_id]"), request.getParameter("client_message_id"));
+        String clientId = request.getContentType() != null && request.getContentType().toLowerCase().startsWith("multipart/")
+                ? null
+                : first(request.getParameter("message[client_message_id]"), request.getParameter("client_message_id"));
         if (!clientIdOk(clientId)) {
             byte[] bytes = new byte[16];
             random.nextBytes(bytes);
             clientId = "c" + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         }
-        Database.PostResult result = database.post(token, roomId, clientId, body);
+        Database.PostResult result;
+        synchronized (publishOrder) {
+            result = database.post(token, roomId, clientId, body, fileName, fileType, fileBytes);
+            if (result.status() == 200) {
+                Runnable hook = beforePublishForTest;
+                beforePublishForTest = null;
+                if (hook != null) {
+                    hook.run();
+                }
+                events.publish(roomId, messageFragment(result.message()));
+            }
+        }
         if (result.status() == 401) {
             redirect(response, "/session/new");
             return;
@@ -436,6 +530,483 @@ public final class CampfireEngine {
         }
         Database.Person person = database.authenticate(token);
         return person != null && person.id() == userId;
+    }
+
+    private void live(HttpServletRequest request, HttpServletResponse response, long roomId) throws IOException {
+        if ("HEAD".equals(request.getMethod())) {
+            protect(response);
+            response.setStatus(200);
+            response.setContentType("text/event-stream;charset=UTF-8");
+            response.setContentLength(0);
+            return;
+        }
+        int pending = failLiveForTest.get();
+        if (pending > 0 && failLiveForTest.compareAndSet(pending, pending - 1)) {
+            text(response, 503, "please retry");
+            return;
+        }
+        if (requireMember(request, response, roomId) == null) {
+            return;
+        }
+        if (!request.isAsyncSupported() || !streams.tryAcquire()) {
+            text(response, 503, "please retry");
+            return;
+        }
+        AsyncContext async;
+        try {
+            async = request.startAsync(request, response);
+        } catch (IllegalStateException e) {
+            streams.release();
+            text(response, 503, "please retry");
+            return;
+        }
+        async.setTimeout(0);
+        HttpServletRequest asyncRequest = (HttpServletRequest) async.getRequest();
+        HttpServletResponse asyncResponse = (HttpServletResponse) async.getResponse();
+        Thread worker = new Thread(() -> {
+            try {
+                writeLive(asyncRequest, asyncResponse, roomId);
+            } catch (IOException ignored) {
+                // The browser closed the stream.
+            } finally {
+                streams.release();
+                try {
+                    async.complete();
+                } catch (IllegalStateException ignored) {
+                    // The container already finished this request.
+                }
+            }
+        }, "campfire-events");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void writeLive(HttpServletRequest request, HttpServletResponse response, long roomId) throws IOException {
+        protect(response);
+        response.setStatus(200);
+        response.setContentType("text/event-stream;charset=UTF-8");
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("X-Accel-Buffering", "no");
+        long replayAfter = afterId(request);
+        // Subscribe first so a post that lands during replay is queued instead of falling between the query and the poll.
+        RoomEvents.Subscription subscription = events.subscribe(roomId);
+        ServletOutputStream out = response.getOutputStream();
+        try {
+            out.write(":\n\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            if (!stillMember(request, roomId)) {
+                return;
+            }
+            while (replayAfter >= 0) {
+                Runnable beforeBatch = beforeReplayBatchForTest;
+                if (beforeBatch != null) {
+                    beforeBatch.run();
+                }
+                if (!stillMember(request, roomId)) {
+                    return;
+                }
+                List<Database.Msg> missed = database.after(roomId, replayAfter, 40);
+                if (missed.isEmpty()) {
+                    break;
+                }
+                for (Database.Msg message : missed) {
+                    writeEvent(out, messageFragment(message));
+                    replayAfter = message.id();
+                }
+                out.flush();
+                if (missed.size() < 40) {
+                    break;
+                }
+            }
+            Runnable hold = beforeLivePollForTest;
+            beforeLivePollForTest = null;
+            if (hold != null) {
+                hold.run();
+            }
+            while (!Thread.currentThread().isInterrupted()) {
+                String html = subscription.poll(15, TimeUnit.SECONDS);
+                if (!stillMember(request, roomId)) {
+                    return;
+                }
+                if (html == null) {
+                    out.write(":\n\n".getBytes(StandardCharsets.UTF_8));
+                } else if (RoomEvents.RESYNC.equals(html)) {
+                    return;
+                } else {
+                    writeEvent(out, html);
+                }
+                out.flush();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            events.unsubscribe(subscription);
+        }
+    }
+
+    /**
+     * Negative when the caller did not ask for messages posted after the rendered page.
+     * A reconnect sends {@code Last-Event-ID}. The newer of that and {@code after} is the cursor.
+     */
+    private static long afterId(HttpServletRequest request) {
+        Long query = cursor(query(request.getQueryString(), "after"));
+        Long header = cursor(request.getHeader("Last-Event-ID"));
+        if (query == null && header == null) {
+            return -1;
+        }
+        long value = query == null ? -1 : query;
+        if (header != null) {
+            value = value < 0 ? header : Math.max(value, header);
+        }
+        return value;
+    }
+
+    /** Absent when the field was not sent. {@link Long#MAX_VALUE} when it was sent but is not a number. */
+    private static Long cursor(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private boolean stillMember(HttpServletRequest request, long roomId) {
+        Database.Person user = database.authenticate(cookie(request, "session_token"));
+        return user != null && database.member(user.id(), roomId);
+    }
+
+    private static void writeEvent(ServletOutputStream out, String html) throws IOException {
+        String normalized = html.replace("\r\n", "\n").replace('\r', '\n');
+        long id = eventId(normalized);
+        if (id > 0) {
+            out.write(("id: " + id + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+        out.write("data: ".getBytes(StandardCharsets.UTF_8));
+        out.write(normalized.replace("\n", "\ndata: ").getBytes(StandardCharsets.UTF_8));
+        out.write("\n\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static long eventId(String html) {
+        String marker = "data-message-id=\"";
+        int at = html.indexOf(marker);
+        if (at < 0) {
+            return -1;
+        }
+        int start = at + marker.length();
+        int end = html.indexOf('"', start);
+        if (end < 0) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(html.substring(start, end));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private void attachment(HttpServletRequest request, HttpServletResponse response, String path) throws IOException {
+        String raw = path.substring("/attachments/".length());
+        long id;
+        try {
+            id = Long.parseLong(raw);
+        } catch (NumberFormatException e) {
+            text(response, 404, "not found");
+            return;
+        }
+        Database.FileBlob file = database.attachment(cookie(request, "session_token"), id);
+        if (file == null || file.bytes() == null) {
+            text(response, 404, "not found");
+            return;
+        }
+        String imageType = canonicalImageType(file.contentType());
+        protect(response);
+        response.setHeader("Cache-Control", "private, no-store");
+        response.setStatus(200);
+        response.setContentType(imageType == null ? "application/octet-stream" : imageType);
+        response.setHeader("Content-Disposition", contentDisposition(imageType != null, file.name()));
+        response.setContentLength(file.bytes().length);
+        if (!"HEAD".equals(request.getMethod())) {
+            response.getOutputStream().write(file.bytes());
+        }
+    }
+
+    private static final class Upload {
+        private String body;
+        private String fileName;
+        private String fileType;
+        private byte[] fileBytes;
+        private boolean tooBig;
+    }
+
+    private static boolean previewable(String contentType) {
+        return canonicalImageType(contentType) != null;
+    }
+
+    /** A browser-previewable image with one canonical type. Parameters and lists are not images. */
+    private static String canonicalImageType(String contentType) {
+        if (contentType == null) {
+            return null;
+        }
+        String type = contentType.trim().toLowerCase();
+        if (type.indexOf(',') >= 0 || type.indexOf(';') >= 0 || type.indexOf(' ') >= 0 || type.indexOf('\t') >= 0) {
+            return null;
+        }
+        return switch (type) {
+            case "image/png", "image/gif", "image/webp", "image/jpeg" -> type;
+            default -> null;
+        };
+    }
+
+    /** ASCII `filename` plus RFC 5987 `filename*`, so a non-ASCII name does not drop the header. */
+    private static String contentDisposition(boolean inline, String name) {
+        String filename = name == null || name.isBlank() ? "download" : name.replaceAll("[\\r\\n\"]", "");
+        StringBuilder ascii = new StringBuilder(filename.length());
+        for (int i = 0; i < filename.length(); i++) {
+            char c = filename.charAt(i);
+            ascii.append(c >= 0x20 && c <= 0x7E ? c : '_');
+        }
+        if (ascii.isEmpty() || ascii.toString().isBlank()) {
+            ascii.setLength(0);
+            ascii.append("download");
+        }
+        String encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
+        return (inline ? "inline" : "attachment") + "; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded;
+    }
+
+    /** Tomcat reports a multipart part over the container limit with this exception, after consuming the body. */
+    private static boolean sizeLimited(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String type = current.getClass().getName();
+            if (type.endsWith("SizeLimitExceededException") || type.endsWith("FileSizeLimitExceededException")) {
+                return true;
+            }
+            String message = current.getMessage();
+            if (message != null && message.toLowerCase().contains("exceeds its maximum")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** One file and the text fields from a browser multipart post. Tomcat has not parsed it yet. */
+    private static Upload upload(HttpServletRequest request) throws IOException {
+        try {
+            java.util.Collection<jakarta.servlet.http.Part> parts = request.getParts();
+            if (parts != null && !parts.isEmpty()) {
+                return fromParts(parts);
+            }
+        } catch (IllegalStateException | jakarta.servlet.ServletException e) {
+            if (sizeLimited(e)) {
+                Upload rejected = new Upload();
+                rejected.tooBig = true;
+                return rejected;
+            }
+            // The container has not parsed this body. Read it below.
+        }
+        String header = request.getContentType();
+        int marker = header.toLowerCase().indexOf("boundary=");
+        if (marker < 0) {
+            return null;
+        }
+        String boundary = header.substring(marker + "boundary=".length()).trim();
+        int semi = boundary.indexOf(';');
+        if (semi >= 0) {
+            boundary = boundary.substring(0, semi).trim();
+        }
+        if (boundary.length() >= 2 && boundary.startsWith("\"") && boundary.endsWith("\"")) {
+            boundary = boundary.substring(1, boundary.length() - 1);
+        }
+        byte[] raw = readLimited(request.getInputStream(), MAX_FILE + 64_000);
+        if (raw == null) {
+            Upload rejected = new Upload();
+            rejected.tooBig = true;
+            return rejected;
+        }
+        byte[] dash = ("--" + boundary).getBytes(StandardCharsets.ISO_8859_1);
+        Upload upload = new Upload();
+        boolean closed = false;
+        int cursor = indexOfBoundary(raw, dash, 0);
+        while (cursor >= 0) {
+            cursor += dash.length;
+            if (delimiter(raw, cursor) == 2) {
+                closed = true;
+                break;
+            }
+            if (delimiter(raw, cursor) != 1) {
+                return null;
+            }
+            if (cursor + 1 < raw.length && raw[cursor] == '\r') {
+                cursor += 2;
+            } else if (cursor < raw.length && raw[cursor] == '\n') {
+                cursor += 1;
+            }
+            int next = indexOfBoundary(raw, dash, cursor);
+            if (next < 0) {
+                return null;
+            }
+            int headerEnd = -1;
+            int sep = 0;
+            int crlf = indexOf(raw, "\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1), cursor);
+            int lf = indexOf(raw, "\n\n".getBytes(StandardCharsets.ISO_8859_1), cursor);
+            if (crlf >= 0 && crlf <= next) {
+                headerEnd = crlf;
+                sep = 4;
+            }
+            if (lf >= 0 && lf <= next && (headerEnd < 0 || lf < headerEnd)) {
+                headerEnd = lf;
+                sep = 2;
+            }
+            if (headerEnd < 0) {
+                cursor = next;
+                continue;
+            }
+            String headers = new String(raw, cursor, headerEnd - cursor, StandardCharsets.ISO_8859_1);
+            int start = headerEnd + sep;
+            int end = next;
+            if (end - 2 >= start && raw[end - 2] == '\r' && raw[end - 1] == '\n') {
+                end -= 2;
+            } else if (end - 1 >= start && raw[end - 1] == '\n') {
+                end -= 1;
+            }
+            byte[] value = Arrays.copyOfRange(raw, start, Math.max(start, end));
+            String name = disposition(headers, "name");
+            if ("file".equals(name)) {
+                String submitted = disposition(headers, "filename");
+                if (value.length == 0 && (submitted == null || submitted.isBlank())) {
+                    cursor = next;
+                    continue;
+                }
+                upload.fileName = submitted == null || submitted.isBlank() ? "file" : submitted;
+                int type = headers.toLowerCase().indexOf("content-type:");
+                upload.fileType = type < 0 ? "application/octet-stream" : headers.substring(type + "content-type:".length()).trim();
+                int line = upload.fileType.indexOf('\n');
+                if (line >= 0) {
+                    upload.fileType = upload.fileType.substring(0, line).trim();
+                }
+                upload.fileBytes = value;
+            } else if ("body".equals(name) || "message[body]".equals(name)) {
+                upload.body = new String(value, StandardCharsets.UTF_8);
+            }
+            cursor = next;
+        }
+        return closed ? upload : null;
+    }
+
+    private static String disposition(String headers, String key) {
+        String needle = key + "=\"";
+        int at = headers.indexOf(needle);
+        if (at < 0) {
+            return null;
+        }
+        int start = at + needle.length();
+        int end = headers.indexOf('"', start);
+        return end < 0 ? null : headers.substring(start, end);
+    }
+
+    private static Upload fromParts(java.util.Collection<jakarta.servlet.http.Part> parts) throws IOException {
+        Upload upload = new Upload();
+        for (jakarta.servlet.http.Part part : parts) {
+            byte[] value = readLimited(part.getInputStream(), MAX_FILE + 64_000);
+            if (value == null) {
+                upload.tooBig = true;
+                return upload;
+            }
+            if ("file".equals(part.getName())) {
+                String submitted = part.getSubmittedFileName();
+                if (value.length == 0 && (submitted == null || submitted.isBlank())) {
+                    continue;
+                }
+                upload.fileName = submitted == null || submitted.isBlank() ? "file" : submitted;
+                upload.fileType = part.getContentType() == null ? "application/octet-stream" : part.getContentType();
+                upload.fileBytes = value;
+            } else if ("body".equals(part.getName()) || "message[body]".equals(part.getName())) {
+                upload.body = new String(value, StandardCharsets.UTF_8);
+            }
+        }
+        return upload;
+    }
+
+    private static int indexOfBoundary(byte[] raw, byte[] dash, int from) {
+        int at = indexOf(raw, dash, from);
+        while (at >= 0) {
+            boolean lineStart = at == 0 || raw[at - 1] == '\n';
+            if (lineStart && delimiter(raw, at + dash.length) != 0) {
+                return at;
+            }
+            at = indexOf(raw, dash, at + 1);
+        }
+        return -1;
+    }
+
+    /**
+     * 2 when the matched boundary is the closing {@code --boundary--} line.
+     * 1 when it starts another part. 0 when the bytes only share the boundary's prefix.
+     * A line ending is LF or CRLF. A bare carriage return is not enough, so a cut-off
+     * {@code --boundary--\r} cannot accept the part. EOF is a line ending only for the close.
+     */
+    private static int delimiter(byte[] raw, int after) {
+        int end = after;
+        boolean closing = false;
+        if (after + 1 < raw.length && raw[after] == '-' && raw[after + 1] == '-') {
+            closing = true;
+            end = after + 2;
+            while (end < raw.length && (raw[end] == ' ' || raw[end] == '\t')) {
+                end++;
+            }
+        }
+        if (end >= raw.length) {
+            return closing ? 2 : 0;
+        }
+        if (raw[end] == '\n' || (raw[end] == '\r' && end + 1 < raw.length && raw[end + 1] == '\n')) {
+            return closing ? 2 : 1;
+        }
+        return 0;
+    }
+
+    private static byte[] readLimited(InputStream in, int max) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = in.read(buffer)) >= 0) {
+            total += read;
+            if (total > max) {
+                return null;
+            }
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private static int indexOf(byte[] raw, byte[] needle, int from) {
+        if (needle.length == 0 || from < 0) {
+            return -1;
+        }
+        for (int i = from; i + needle.length <= raw.length; i++) {
+            boolean match = true;
+            for (int j = 0; j < needle.length; j++) {
+                if (raw[i + j] != needle[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static String bearerToken(HttpServletRequest request) {
+        String header = request.getHeader("Authorization");
+        if (header == null || !header.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return null;
+        }
+        String token = header.substring(7).trim();
+        return token.isEmpty() ? null : token;
     }
 
     private static String sessionCookie(HttpServletRequest request, String token, int maxAge) {
@@ -764,16 +1335,31 @@ public final class CampfireEngine {
             html.append("<a class=\"older\" href=\"/rooms/").append(roomId).append("?before=").append(messages.get(0).id()).append("\">Older</a>");
         }
         if (messages.isEmpty()) {
-            html.append("<p class=\"empty\">No older messages.</p>");
+            html.append(older ? "<p class=\"empty\">No older messages.</p>" : "<p class=\"empty\">No messages yet.</p>");
         } else {
             messagesHtml(html, messages);
         }
-        html.append("</main><form class=\"composer\" method=\"post\" action=\"/rooms/");
+        html.append("</main><form class=\"composer\" method=\"post\" enctype=\"multipart/form-data\" action=\"/rooms/");
         html.append(roomId);
-        html.append("/messages\"><textarea name=\"body\" rows=\"2\" required placeholder=\"Message ");
+        html.append("/messages\"><textarea name=\"body\" rows=\"2\" placeholder=\"Message ");
         escape(html, name);
-        html.append("\"></textarea><button type=\"submit\">Send</button></form>");
-        html.append("<script>var t=document.querySelector('.transcript');if(t)t.scrollTop=t.scrollHeight</script>");
+        html.append("\"></textarea><input class=\"file\" type=\"file\" name=\"file\" aria-label=\"Attach a file\"><button type=\"submit\">Send</button></form>");
+        html.append("<script>(function(){var t=document.querySelector('.transcript');if(t)t.scrollTop=t.scrollHeight;");
+        html.append("var b=document.querySelector('#alerts');if(b)b.addEventListener('click',function(){if(window.Notification)Notification.requestPermission();});");
+        if (!older) {
+            long lastId = messages.isEmpty() ? 0 : messages.get(messages.size() - 1).id();
+            html.append("if(window.EventSource){var wait=1000,last=");
+            html.append(lastId);
+            html.append(";function open(){var es=new EventSource('/rooms/");
+            html.append(roomId);
+            html.append("/events?after='+last);es.onmessage=function(ev){wait=1000;if(!t)return;var w=document.createElement('div');w.innerHTML=ev.data;var n=w.querySelector('.message');if(!n)return;");
+            html.append("var id=n.getAttribute('data-message-id');var seen=ev.lastEventId?parseInt(ev.lastEventId,10):NaN;");
+            html.append("if(id&&t.querySelector('[data-message-id=\"'+id+'\"]')){if(!isNaN(seen))last=seen;return;}");
+            html.append("t.appendChild(n);t.scrollTop=t.scrollHeight;if(!isNaN(seen))last=seen;");
+            html.append("if(document.hidden&&window.Notification&&Notification.permission==='granted'){new Notification('Campfire',{body:(n.innerText||'').slice(0,140)});}");
+            html.append("};es.onerror=function(){if(es.readyState!==EventSource.CLOSED)return;var delay=wait;wait=Math.min(wait*2,15000);setTimeout(open,delay);};}open();}");
+        }
+        html.append("})();</script>");
         closeShell(html);
         return html.toString().getBytes(StandardCharsets.UTF_8);
     }
@@ -805,7 +1391,21 @@ public final class CampfireEngine {
             escape(html, message.clientId());
             html.append("\"><p>");
             escape(html, message.body());
-            html.append("</p></div></turbo-frame></div>");
+            html.append("</p>");
+            if (message.fileId() != null) {
+                html.append("<p>");
+                if (previewable(message.fileType())) {
+                    html.append("<img class=\"preview\" alt=\"");
+                    escape(html, message.fileName());
+                    html.append("\" src=\"/attachments/").append(message.fileId()).append("\">");
+                } else {
+                    html.append("<a href=\"/attachments/").append(message.fileId()).append("\">");
+                    escape(html, message.fileName() == null ? "Download" : message.fileName());
+                    html.append("</a>");
+                }
+                html.append("</p>");
+            }
+            html.append("</div></turbo-frame></div>");
         }
     }
 
@@ -848,7 +1448,7 @@ public final class CampfireEngine {
         }
         html.append("</nav><div class=\"aside-foot\"><span>");
         escape(html, user);
-        html.append("</span><form method=\"post\" action=\"/session/logout\"><button class=\"quiet\" type=\"submit\">Sign out</button></form></div></aside><div class=\"column\">");
+            html.append("</span><button class=\"quiet\" type=\"button\" id=\"alerts\">Alerts</button><form method=\"post\" action=\"/session/logout\"><button class=\"quiet\" type=\"submit\">Sign out</button></form></div></aside><div class=\"column\">");
     }
 
     private static void closeShell(StringBuilder html) {
@@ -864,6 +1464,12 @@ public final class CampfireEngine {
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static String messageFragment(Database.Msg message) {
+        StringBuilder html = new StringBuilder(256);
+        messagesHtml(html, List.of(message));
+        return html.toString();
     }
 
     private static String turbo(long roomId, Database.Msg message) {
