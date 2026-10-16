@@ -397,6 +397,7 @@ public final class CampfireEngine {
         String fileType = null;
         byte[] fileBytes = null;
         String body;
+        String clientId;
         if (request.getContentType() != null && request.getContentType().toLowerCase().startsWith("multipart/")) {
             Upload upload = upload(request);
             if (upload == null) {
@@ -415,8 +416,10 @@ public final class CampfireEngine {
             fileName = upload.fileName;
             fileType = upload.fileType;
             fileBytes = upload.fileBytes;
+            clientId = upload.clientId;
         } else {
             body = first(request.getParameter("message[body]"), request.getParameter("body"));
+            clientId = first(request.getParameter("message[client_message_id]"), request.getParameter("client_message_id"));
         }
         if ((body == null || body.isBlank()) && fileBytes == null) {
             text(response, 422, "empty message");
@@ -429,9 +432,6 @@ public final class CampfireEngine {
             text(response, 413, "message too long");
             return;
         }
-        String clientId = request.getContentType() != null && request.getContentType().toLowerCase().startsWith("multipart/")
-                ? null
-                : first(request.getParameter("message[client_message_id]"), request.getParameter("client_message_id"));
         if (!clientIdOk(clientId)) {
             byte[] bytes = new byte[16];
             random.nextBytes(bytes);
@@ -738,6 +738,7 @@ public final class CampfireEngine {
         private String fileName;
         private String fileType;
         private byte[] fileBytes;
+        private String clientId;
         private boolean tooBig;
     }
 
@@ -889,10 +890,16 @@ public final class CampfireEngine {
                 upload.fileBytes = value;
             } else if ("body".equals(name) || "message[body]".equals(name)) {
                 upload.body = new String(value, StandardCharsets.UTF_8);
+            } else if (clientIdField(name) && (upload.clientId == null || upload.clientId.isBlank())) {
+                upload.clientId = new String(value, StandardCharsets.UTF_8).trim();
             }
             cursor = next;
         }
         return closed ? upload : null;
+    }
+
+    private static boolean clientIdField(String name) {
+        return "client_message_id".equals(name) || "message[client_message_id]".equals(name);
     }
 
     private static String disposition(String headers, String key) {
@@ -924,6 +931,8 @@ public final class CampfireEngine {
                 upload.fileBytes = value;
             } else if ("body".equals(part.getName()) || "message[body]".equals(part.getName())) {
                 upload.body = new String(value, StandardCharsets.UTF_8);
+            } else if (clientIdField(part.getName()) && (upload.clientId == null || upload.clientId.isBlank())) {
+                upload.clientId = new String(value, StandardCharsets.UTF_8).trim();
             }
         }
         return upload;
@@ -1345,7 +1354,6 @@ public final class CampfireEngine {
         escape(html, name);
         html.append("\"></textarea><input class=\"file\" type=\"file\" name=\"file\" aria-label=\"Attach a file\"><button type=\"submit\">Send</button></form>");
         html.append("<script>(function(){var t=document.querySelector('.transcript');if(t)t.scrollTop=t.scrollHeight;");
-        html.append("var b=document.querySelector('#alerts');if(b)b.addEventListener('click',function(){if(window.Notification)Notification.requestPermission();});");
         if (!older) {
             long lastId = messages.isEmpty() ? 0 : messages.get(messages.size() - 1).id();
             html.append("if(window.EventSource){var wait=1000,last=");
@@ -1452,7 +1460,7 @@ public final class CampfireEngine {
     }
 
     private static void closeShell(StringBuilder html) {
-        html.append("</div></body></html>");
+        html.append("<script>var b=document.querySelector('#alerts');if(b)b.addEventListener('click',function(){if(window.Notification)Notification.requestPermission();});</script></div></body></html>");
     }
 
     private static byte[] resource(String name) {

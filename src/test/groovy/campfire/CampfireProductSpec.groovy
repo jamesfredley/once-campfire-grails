@@ -731,9 +731,38 @@ class CampfireProductSpec extends Specification {
         script.contains('data-message-id')
         script.contains("t.querySelector('[data-message-id=\"'+id+'\"]')")
         !script.contains('getElementById(n.id)')
+        script.contains("querySelector('#alerts')")
 
         cleanup:
         Thread.allStackTraces.keySet().findAll { it.name == 'campfire-events' }*.interrupt()
+        database?.close()
+    }
+
+    void 'a multipart post keeps the client id and search wires alerts'() {
+        given:
+        def database = Database.open(Files.createTempDirectory('campfire-multipart-id').resolve('campfire.sqlite'), 2, true)
+        def engine = new CampfireEngine(database, new ResponseCache(1), new RoomEvents())
+        def clientId = 'multipartid' + System.nanoTime()
+        def marker = 'kept-id-' + System.nanoTime()
+        def payload = ('--PART\r\nContent-Disposition: form-data; name="client_message_id"\r\n\r\n' + clientId +
+                '\r\n--PART\r\nContent-Disposition: form-data; name="message[client_message_id]"\r\n\r\nignored' +
+                '\r\n--PART\r\nContent-Disposition: form-data; name="body"\r\n\r\n' + marker + '\r\n--PART--\r\n').bytes
+
+        when:
+        def posted = postMultipart(engine, 'multipart/form-data; boundary=PART', payload)
+        def search = new MockHttpServletResponse()
+        def request = new MockHttpServletRequest('GET', '/searches')
+        request.addHeader('Cookie', 'session_token=bench')
+        request.addHeader('Host', 'localhost')
+        engine.handle(request, search)
+
+        then:
+        posted.status == 200
+        posted.contentAsString.contains('id="message_' + clientId + '"')
+        !posted.contentAsString.contains('id="message_ignored"')
+        search.contentAsString.contains("querySelector('#alerts')")
+
+        cleanup:
         database?.close()
     }
 
