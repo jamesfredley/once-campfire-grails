@@ -142,4 +142,44 @@ class CampfireFunctionalSpec extends ContainerGebSpec {
         cleanup:
         campfireEngine?.clearLiveFailures()
     }
+
+    void 'clicking Alerts asks for notification permission on every page that shows the button'() {
+        given:
+        to SignInPage
+        email.value('david@example.com')
+        passwordField.value('password')
+        submit.click()
+
+        expect:
+        at RoomPage
+
+        when:
+        def roomAsks = askForAlerts()
+
+        then:
+        roomAsks == 1
+
+        when:
+        to SearchPage
+        def searchAsks = askForAlerts()
+
+        then:
+        at SearchPage
+        searchAsks == 1
+
+        when:
+        go '/users/me/sidebar'
+        def listAsks = askForAlerts()
+
+        then:
+        $('h1').text() == 'Rooms'
+        listAsks == 1
+    }
+
+    private int askForAlerts() {
+        js.exec('window.alertsClicked = 0; window.Notification = window.Notification || function Notification() {}; Notification.requestPermission = function () { window.alertsClicked += 1; return Promise.resolve("granted"); };')
+        $('#alerts').click()
+        waitFor { js.exec('return window.alertsClicked') == 1 }
+        (js.exec('return window.alertsClicked') as Number).intValue()
+    }
 }

@@ -738,32 +738,106 @@ class CampfireProductSpec extends Specification {
         database?.close()
     }
 
-    void 'a multipart post keeps the client id and search wires alerts'() {
+    void 'every client id field combination is kept'() {
         given:
         def database = Database.open(Files.createTempDirectory('campfire-multipart-id').resolve('campfire.sqlite'), 2, true)
         def engine = new CampfireEngine(database, new ResponseCache(1), new RoomEvents())
-        def clientId = 'multipartid' + System.nanoTime()
-        def marker = 'kept-id-' + System.nanoTime()
-        def payload = ('--PART\r\nContent-Disposition: form-data; name="client_message_id"\r\n\r\n' + clientId +
-                '\r\n--PART\r\nContent-Disposition: form-data; name="message[client_message_id]"\r\n\r\nignored' +
-                '\r\n--PART\r\nContent-Disposition: form-data; name="body"\r\n\r\n' + marker + '\r\n--PART--\r\n').bytes
+        def n = System.nanoTime()
 
-        when:
-        def posted = postMultipart(engine, 'multipart/form-data; boundary=PART', payload)
-        def search = new MockHttpServletResponse()
-        def request = new MockHttpServletRequest('GET', '/searches')
-        request.addHeader('Cookie', 'session_token=bench')
-        request.addHeader('Host', 'localhost')
-        engine.handle(request, search)
+        expect:
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'client_message_id', "plain${n}", 'body', "plain-body-${n}")), "plain${n}")
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'message[client_message_id]', "bracket${n}", 'body', "bracket-body-${n}")), "bracket${n}")
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'client_message_id', "firstplain${n}", 'message[client_message_id]', "secondbracket${n}", 'body', "both-plain-first-${n}")), "firstplain${n}")
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'message[client_message_id]', "firstbracket${n}", 'client_message_id', "secondplain${n}", 'body', "both-bracket-first-${n}")), "firstbracket${n}")
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'client_message_id', '', 'message[client_message_id]', "afterblank${n}", 'body', "blank-plain-${n}")), "afterblank${n}")
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'message[client_message_id]', '', 'client_message_id', "afterblankplain${n}", 'body', "blank-bracket-${n}")), "afterblankplain${n}")
+        kept(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'client_message_id', '   ', 'message[client_message_id]', "afterspace${n}", 'body', "space-plain-${n}")), "afterspace${n}")
+        generatedId(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'client_message_id', '', 'message[client_message_id]', '', 'body', "both-blank-${n}")))
+        generatedId(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'body', "neither-${n}")))
+        generatedId(postMultipart(engine, 'multipart/form-data; boundary=PART', rawClientId(
+                'client_message_id', 'bad id', 'body', "invalid-${n}")))
 
-        then:
-        posted.status == 200
-        posted.contentAsString.contains('id="message_' + clientId + '"')
-        !posted.contentAsString.contains('id="message_ignored"')
-        search.contentAsString.contains("querySelector('#alerts')")
+        kept(postParts(engine, [part('client_message_id', "partplain${n}"), part('message[client_message_id]', "partbracket${n}"), part('body', "part-plain-first-${n}")]), "partplain${n}")
+        kept(postParts(engine, [part('message[client_message_id]', "partfirst${n}"), part('client_message_id', "partsecond${n}"), part('body', "part-bracket-first-${n}")]), "partfirst${n}")
+        kept(postParts(engine, [part('client_message_id', ' '), part('message[client_message_id]', "partafter${n}"), part('body', "part-blank-${n}")]), "partafter${n}")
+        kept(postParts(engine, [part('message[client_message_id]', "partonly${n}"), part('body', "part-only-bracket-${n}")]), "partonly${n}")
+        kept(postParts(engine, [part('client_message_id', "partonlyplain${n}"), part('body', "part-only-plain-${n}")]), "partonlyplain${n}")
+        generatedId(postParts(engine, [part('body', "part-neither-${n}")]))
+
+        kept(postFields(engine, "form-plain-${n}", ['client_message_id': "formplain${n}"]), "formplain${n}")
+        kept(postFields(engine, "form-bracket-${n}", ['message[client_message_id]': "formbracket${n}"]), "formbracket${n}")
+        kept(postFields(engine, "form-both-${n}", ['message[client_message_id]': "formpreferred${n}", 'client_message_id': "formfallback${n}"]), "formpreferred${n}")
+        kept(postFields(engine, "form-empty-preferred-${n}", ['message[client_message_id]': '', 'client_message_id': "formempty${n}"]), "formempty${n}")
+        generatedId(postFields(engine, "form-both-empty-${n}", ['message[client_message_id]': '', 'client_message_id': '']))
+        generatedId(postFields(engine, "form-space-preferred-${n}", ['message[client_message_id]': ' ', 'client_message_id': "formspace${n}"]))
+        generatedId(postFields(engine, "form-neither-${n}", [:]))
 
         cleanup:
         database?.close()
+    }
+
+    private static void kept(MockHttpServletResponse posted, String clientId) {
+        assert posted.status == 200
+        assert posted.contentAsString.contains('id="message_' + clientId + '"')
+    }
+
+    private static void generatedId(MockHttpServletResponse posted) {
+        assert posted.status == 200
+        def matcher = posted.contentAsString =~ /id="message_([^"]+)"/
+        assert matcher.find()
+        assert matcher.group(1) ==~ /c[A-Za-z0-9_-]+/
+    }
+
+    private static byte[] rawClientId(String... nameThenValue) {
+        def out = new StringBuilder()
+        for (int i = 0; i < nameThenValue.length; i += 2) {
+            out.append('--PART\r\nContent-Disposition: form-data; name="')
+            out.append(nameThenValue[i])
+            out.append('"\r\n\r\n')
+            out.append(nameThenValue[i + 1])
+            out.append('\r\n')
+        }
+        out.append('--PART--\r\n')
+        out.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    }
+
+    private static MockPart part(String name, String value) {
+        new MockPart(name, value.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    }
+
+    private static MockHttpServletResponse postParts(CampfireEngine engine, List<MockPart> parts) {
+        def request = new MockHttpServletRequest('POST', '/rooms/2/messages')
+        request.contentType = 'multipart/form-data; boundary=PARTS'
+        parts.each { request.addPart(it) }
+        request.addHeader('Cookie', 'session_token=bench')
+        request.addHeader('Host', 'localhost')
+        request.addHeader('Sec-Fetch-Site', 'same-origin')
+        request.addHeader('Accept', 'text/vnd.turbo-stream.html')
+        def response = new MockHttpServletResponse()
+        engine.handle(request, response)
+        response
+    }
+
+    private static MockHttpServletResponse postFields(CampfireEngine engine, String body, Map<String, String> fields) {
+        def request = new MockHttpServletRequest('POST', '/rooms/2/messages')
+        request.setParameter('body', body)
+        fields.each { name, value -> request.setParameter(name, value) }
+        request.addHeader('Cookie', 'session_token=bench')
+        request.addHeader('Host', 'localhost')
+        request.addHeader('Sec-Fetch-Site', 'same-origin')
+        request.addHeader('Accept', 'text/vnd.turbo-stream.html')
+        def response = new MockHttpServletResponse()
+        engine.handle(request, response)
+        response
     }
 
     private static MockHttpServletResponse postWithClientId(CampfireEngine engine, String clientId, String body) {
