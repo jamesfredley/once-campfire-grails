@@ -2,7 +2,7 @@
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
-A Grails 8.0.0 group chat shaped like [Basecamp Campfire](https://github.com/basecamp/once-campfire). The numbers below are the comparison. The Grails column is an estimate for the machine used to publish the other ports, not a run on that machine.
+A [Grails](https://grails.apache.org/) 8.0.0 group chat shaped like [Basecamp Campfire](https://github.com/basecamp/once-campfire). The numbers below are the comparison. The Grails column is an estimate for the machine used to publish the other ports, not a run on that machine.
 
 ## Comparison
 
